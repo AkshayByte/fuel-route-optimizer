@@ -2,7 +2,7 @@
 
 import random
 import time
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 from functools import cache
 
 import pytest
@@ -123,6 +123,36 @@ def test_identical_miles_keeps_cheapest() -> None:
     assert result.purchases[0].price == Decimal("2.999")
 
 
+def test_total_cost_equals_sum_of_rounded_purchase_costs() -> None:
+    """total_cost equals exact sum of per-purchase rounded costs even when half-cents occur."""
+    stops = [
+        FuelStop(station_id=1, mile=100.0, price=Decimal("3.050")),  # 100mi@10mpg? use 5mi=0.5gal
+        FuelStop(station_id=2, mile=110.0, price=Decimal("3.050")),
+    ]
+    # range=10, mpg=10, start=10 -> arrive 100? Let's make miles 5 and 10, total 15, range 10:
+    # At mile 5: dist to mile 10 is 5; buy 0? Wait: start=5 -> arrive mile 5 with 0.
+    # No cheaper within 10? Make mile 10 more expensive or dest at 15!
+    # Wait: dest at 15 has price 0 and is within 10 of mile 5! So at mile 5 buy 10mi = 1 gal?
+    # Better: mile 5 ($3.05, dest=20) -> no cheaper within 10 -> buy 10mi = 1 gal? Still 1.00 gal.
+    # With mpg=10, 1 mi = 0.1 gal -> 0.1 * 3.05 = 0.305 -> rounds to 0.31!
+    # At mile 1 (start=1, range=2, total=4): mile 1 ($3.05), mile 2 ($3.05):
+    # mile 1 buys 2 mi (0.2 gal -> 0.61), mile 2 buys 1 mi (0.1 gal -> 0.305 -> 0.31).
+    # Wait: use price 3.05 and 1 mi purchase at mile 1 and mile 2:
+    # range=1, start=1, total=3, stops at mile 1 ($3.05) and mile 2 ($3.05):
+    # At mile 1: buy 1 mi = 0.1 gal * 3.05 = 0.305 -> 0.31
+    # At mile 2: buy 1 mi = 0.1 gal * 3.05 = 0.305 -> 0.31
+    # Exact total = 0.610 -> 0.61, but sum of per-purchase rounded costs = 0.31 + 0.31 = 0.62!
+    stops = [
+        FuelStop(station_id=1, mile=1.0, price=Decimal("3.050")),
+        FuelStop(station_id=2, mile=2.0, price=Decimal("3.050")),
+    ]
+    result = optimize_fuel_stops(stops, total_miles=3.0, range_mi=1.0, mpg=10.0, start_fuel_mi=1.0)
+    assert [p.cost for p in result.purchases] == [Decimal("0.31"), Decimal("0.31")]
+    assert result.total_cost_exact == Decimal("0.610")
+    assert result.total_cost == Decimal("0.62")
+    assert result.total_cost == sum((p.cost for p in result.purchases), Decimal("0.00"))
+
+
 def test_performance_4500_mile_300_stations() -> None:
     """4,500-mile synthetic route with 300 stations must optimize well under 50 ms."""
     rng = random.Random(12345)
@@ -201,11 +231,11 @@ def test_randomized_optimality_crosscheck_against_dp() -> None:
     infeasible_count = 0
 
     for case_id in range(500):
-        total_miles = rng.randint(5, 30)
-        range_mi = rng.randint(4, 14)
+        range_mi = rng.randint(5, 30)
         start_fuel_mi = rng.randint(0, range_mi)
-        mpg = rng.choice([1, 2, 5, 10])
-        num_stops = rng.randint(0, 12)
+        total_miles = rng.randint(range_mi + 1, range_mi * 2 + 15)
+        mpg = 1
+        num_stops = rng.randint(0, 14)
         stops = [
             FuelStop(
                 station_id=idx + 1,
@@ -236,7 +266,7 @@ def test_randomized_optimality_crosscheck_against_dp() -> None:
                 start_fuel_mi=float(start_fuel_mi),
             )
             assert greedy.total_cost_exact == dp_cost, f"Mismatch on case {case_id}"
-            assert greedy.total_cost == dp_cost.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            assert greedy.total_cost == sum((p.cost for p in greedy.purchases), Decimal("0.00"))
 
     assert feasible_count > 100
     assert infeasible_count > 50

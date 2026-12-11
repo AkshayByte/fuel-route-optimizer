@@ -1,5 +1,17 @@
 """Pure-Python optimal refueling planner for a fixed linear route.
 
+Assumptions & Money Model
+-------------------------
+- The vehicle begins at mile 0 with ``start_fuel_mi`` of **free, unbilled** fuel
+  (defaulting to a full 500-mile tank).
+- At the destination (``total_miles``), the optimal plan leaves the vehicle with an
+  **empty tank** (never buying extra fuel past the destination).
+- All quantities and prices use ``Decimal`` arithmetic (no binary float drift).
+  Each purchase's ``cost`` is rounded to the nearest cent (``ROUND_HALF_UP``), and
+  ``total_cost`` equals the exact sum of the per-purchase rounded ``cost`` values so
+  line items always add up to the cent. ``total_cost_exact`` preserves the unrounded
+  ``Decimal`` total.
+
 Why the greedy rule is optimal for a fixed route
 ----------------------------------------------
 Imagine driving along a 1D line from mile 0 to ``total_miles`` with tank capacity
@@ -211,7 +223,7 @@ def optimize_fuel_stops(
 
         fuel_mi = max(Decimal("0"), fuel_mi - step_gap)
 
-    total_cost = total_cost_exact.quantize(CENT_QUANTUM, rounding=ROUND_HALF_UP)
+    total_cost = sum((p.cost for p in purchases), Decimal("0.00"))
     return OptimizationResult(
         purchases=purchases,
         total_cost=total_cost,
