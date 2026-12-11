@@ -62,11 +62,17 @@ REST_FRAMEWORK = {
     "UNAUTHENTICATED_USER": None,
 }
 
-# Routing provider settings
-OPENROUTESERVICE_API_KEY = config("OPENROUTESERVICE_API_KEY", default="")
-OPENROUTESERVICE_BASE_URL = config(
+# Routing provider settings (accept ORS_* or legacy OPENROUTESERVICE_* env names)
+ORS_API_KEY = config("ORS_API_KEY", default="") or config("OPENROUTESERVICE_API_KEY", default="")
+_RAW_ORS_BASE_URL = config("ORS_BASE_URL", default="") or config(
     "OPENROUTESERVICE_BASE_URL",
-    default="https://api.openrouteservice.org",
+    default="https://api.heigit.org",
+)
+# api.openrouteservice.org was shut down on 2026-11-24 in favor of api.heigit.org.
+ORS_BASE_URL = (
+    "https://api.heigit.org"
+    if "api.openrouteservice.org" in _RAW_ORS_BASE_URL
+    else _RAW_ORS_BASE_URL
 )
 ROUTING_TIMEOUT_SECONDS = config("ROUTING_TIMEOUT_SECONDS", default=10, cast=int)
 
