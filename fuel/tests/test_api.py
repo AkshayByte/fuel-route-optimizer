@@ -12,7 +12,8 @@ from rest_framework.test import APIClient
 from rest_framework.throttling import AnonRateThrottle
 
 from fuel.models import GeocodeQuality, Place, RouteCache, Station
-from fuel.services.corridor import invalidate_station_cache
+from fuel.services.corridor import find_corridor_stations, invalidate_station_cache
+from fuel.services.optimizer import FuelStop, optimize_fuel_stops
 from fuel.services.routing import (
     GeocodedPlace,
     NoRouteFound,
@@ -461,6 +462,38 @@ def test_provider_geocoded_input_with_cache_hit() -> None:
     assert r2.status_code == 200
     assert r2.json()["meta"]["cached"] is True
     assert r2.json()["meta"]["external_calls"] == 1  # 1 geocode + 0 directions
+
+
+@pytest.mark.django_db
+def test_api_total_equals_optimizer_total_cost_exact_decimals() -> None:
+    """API total_fuel_cost matches optimizer.total_cost from exact Decimal gallons."""
+    pts, total_miles = _seed_dallas_to_seattle_world()
+    mock_provider = MagicMock()
+    mock_provider.get_route.return_value = RouteResult(
+        points=pts, distance_miles=total_miles, duration_minutes=1950.0
+    )
+
+    corridor = find_corridor_stations(pts, total_miles)
+    direct_opt = optimize_fuel_stops(
+        [FuelStop(station_id=s.station_id, mile=s.mile, price=s.price) for s in corridor],
+        total_miles=total_miles,
+        range_mi=500.0,
+        mpg=10.0,
+        start_fuel_mi=500.0,
+    )
+
+    client = APIClient()
+    with patch("fuel.views.get_routing_provider", return_value=mock_provider):
+        resp = client.post(
+            "/api/route/", {"start": "Dallas, TX", "finish": "Seattle, WA"}, format="json"
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    verify_plan(body, range_miles=500.0, mpg=10.0, initial_fuel_miles=500.0)
+    assert body["totals"]["total_fuel_cost"] == f"{direct_opt.total_cost:.2f}"
+    for api_stop, opt_stop in zip(body["fuel_stops"], direct_opt.purchases, strict=True):
+        assert api_stop["cost"] == f"{opt_stop.cost:.2f}"
+        assert api_stop["gallons_purchased"] == round(float(opt_stop.gallons), 3)
 
 
 @pytest.mark.live

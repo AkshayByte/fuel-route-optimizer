@@ -1,6 +1,6 @@
 """Runtime & test invariant checker for fuel route API response payloads."""
 
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 from typing import Any
 
 from django.conf import settings
@@ -50,11 +50,13 @@ def verify_plan(
         gallons = Decimal(str(stop["gallons_purchased"]))
         price = Decimal(stop["price_per_gallon"])
         actual_cost = Decimal(stop["cost"])
-        expected_cost = (gallons * price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        if abs(expected_cost - actual_cost) > Decimal("0.01"):
+        # cost is rounded to the nearest cent from exact Decimal gallons (<= $0.005);
+        # gallons_purchased is rounded to 3 decimals for display only (<= 0.0005 * price).
+        tolerance = Decimal("0.005") + Decimal("0.0005") * price
+        if abs(actual_cost - gallons * price) > tolerance:
             raise PlanVerificationError(
-                f"Stop {stop['order']} cost mismatch: {gallons} * {price} = {expected_cost}, "
-                f"got {actual_cost}."
+                f"Stop {stop['order']} cost mismatch: |{actual_cost} - {gallons} * "
+                f"{price}| > {tolerance}."
             )
         cost_sum += actual_cost
 

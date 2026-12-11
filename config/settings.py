@@ -9,7 +9,10 @@ DATA_DIR = BASE_DIR / "data"
 
 SECRET_KEY = config("SECRET_KEY", default="django-insecure-local-placeholder-only")
 DEBUG = config("DEBUG", default=False, cast=bool)
-ALLOWED_HOSTS = config("ALLOWED_HOSTS", default="localhost,127.0.0.1", cast=Csv())
+ALLOWED_HOSTS = config("ALLOWED_HOSTS", default="localhost,127.0.0.1", cast=Csv()) or [
+    "localhost",
+    "127.0.0.1",
+]
 
 INSTALLED_APPS = [
     "django.contrib.contenttypes",

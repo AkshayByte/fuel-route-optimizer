@@ -10,7 +10,7 @@ Django REST API that computes a driving route between two US locations and selec
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\pip.exe install -r requirements.txt
-Copy-Item .env.example .env   # then set ORS_API_KEY in .env
+Copy-Item .env.example .env   # set ORS_API_KEY in .env (ALLOWED_HOSTS defaults to localhost,127.0.0.1)
 .\.venv\Scripts\python.exe manage.py bootstrap_data
 .\.venv\Scripts\python.exe manage.py runserver
 ```
@@ -19,7 +19,7 @@ Copy-Item .env.example .env   # then set ORS_API_KEY in .env
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-cp .env.example .env         # then set ORS_API_KEY in .env
+cp .env.example .env         # set ORS_API_KEY in .env (ALLOWED_HOSTS defaults to localhost,127.0.0.1)
 .venv/bin/python manage.py bootstrap_data
 .venv/bin/python manage.py runserver
 ```
@@ -77,7 +77,7 @@ curl -s -X POST http://127.0.0.1:8000/api/route/ \
   "finish": {"input": "Seattle, WA", "label": "Seattle, WA", "lat": 47.6205, "lng": -122.3509, "source": "gazetteer"},
   "route": {
     "distance_miles": 2116.2,
-    "duration_minutes": 1842.5,
+    "duration_minutes": 1824.1,
     "geometry": {"type": "LineString", "coordinates": [[-96.7667, 32.7935], "..."]}
   },
   "fuel_stops": [
@@ -86,19 +86,19 @@ curl -s -X POST http://127.0.0.1:8000/api/route/ \
       "station": {
         "id": 1234,
         "name": "Example Travel Center",
-        "address": "I-35 Exit 100",
+        "address": "I-40 Exit 100",
         "city": "Oklahoma City",
         "state": "OK",
         "lat": 35.4676,
         "lng": -97.5164
       },
-      "mile_marker": 205.4,
+      "mile_marker": 177.06,
       "offset_miles": 1.12,
       "location_precision": "city_centroid",
       "uncertainty_miles": 12.0,
-      "price_per_gallon": "2.999",
-      "gallons_purchased": 45.12,
-      "cost": "135.31"
+      "price_per_gallon": "2.687",
+      "gallons_purchased": 17.706,
+      "cost": "47.57"
     }
   ],
   "totals": {
@@ -168,7 +168,7 @@ All errors return `{"error": {"code": "...", "message": "...", "details"?: {...}
      - `city_centroid`: **`5,624`** (`90.27%`, `uncertainty_miles = min(sqrt(aland_sqmi / pi), 12.0)`)
      - `failed`: **`159`** (`2.55%`, unincorporated highway exits or ambiguous townships; excluded from `Station` table)
    - Imported into SQLite (`import_geocoded`): **`6,071`** stations (`97.45%` of cleaned US stations).
-   - **What centroid accuracy means:** Roughly 62% of OPIS addresses are highway-exit descriptions (e.g., `I-44, EXIT 283 & US-69`), which street geocoders cannot match. Those stations are placed at their city/township centroid with an explicit uncertainty radius (up to `12` miles) and surfaced via `location_precision: "city_centroid"` and `notes`.
+   - **What centroid accuracy means:** Most OPIS truckstop addresses are highway-exit descriptions rather than street numbers (`447` exact Census street matches vs `5,624` centroid fallbacks). Those stations are placed at their city or unambiguous county-subdivision centroid with an explicit uncertainty radius `min(sqrt(aland_sqmi / pi), 12)` miles and surfaced via `location_precision: "city_centroid"` and `notes`.
 
 ---
 
@@ -191,34 +191,34 @@ Verified against an independent exhaustive dynamic program over `(station_idx, i
 
 - **How 1 external call is achieved:** `"City, ST"` and `"City, Statename"` inputs resolve offline against `Place` and `CountySubdivision`; `"lat,lng"` inputs parse locally. Only **1** `POST /openrouteservice/v2/directions/driving-car` call is made per cache miss. `RouteCache` (24h TTL, keyed by SHA-256 of rounded coords + `initial_fuel_miles` + algorithm version) serves repeat `"City, ST"` / `"lat,lng"` requests with **`0`** external calls. *(Note: free-form addresses that fall back to Pelias still make 1 external geocode call on route cache hits.)*
 - **Measured corridor speed:** Vectorized 3D-ECEF spherical `cKDTree` (`scipy`) + `0.25`-mi linear densification handles `20,000` route points x `6,000` stations in **`17.2 ms`**.
-- **Measured live smoke timings (`scripts/smoke_live.py`):**
+- **Measured live latency ranges (`scripts/smoke_live.py` + `LA->NY` A/B runs):**
+  - **Provider-bound cold latency (upstream ORS):** `1.8–37.4 s` across all live runs (`1.80–12.61 s` across typical smoke runs; `2.68–5.92 s` across the 5-run default LA->NY A/B with `4.12 s` median; `28.7–37.4 s` observed during upstream spikes).
+  - **Server compute time (`compute_ms`, excluding ORS):** `115–144 ms` on the first cold request (lazy-loading `6,071` stations from SQLite into memory) and **`29.9–55.0 ms`** on subsequent cold routes.
+  - **Cached repeat (`elapsed_ms`):** **`6.9–13.4 ms`**, `0` external calls.
 
-| Route | Status | Dist (mi) | Stops | Total Cost | External Calls | Cached | Elapsed (ms) | Provider (ms) | Compute (ms) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `Dallas, TX -> Seattle, WA` (cold) | `200` | `2116.20` | `9` | `$496.63` | `1` | `False` | `2581.92` | `2457.87` | `124.05` |
-| `Miami, FL -> Los Angeles, CA` | `200` | `2743.18` | `13` | `$632.18` | `1` | `False` | `3519.59` | `3465.91` | `53.68` |
-| `New York, NY -> Boston, MA` | `200` | `217.00` | `0` | `$0.00` | `1` | `False` | `1834.48` | `1804.57` | `29.91` |
-| `Dallas, TX -> Seattle, WA` (repeat) | `200` | `2116.20` | `9` | `$496.63` | `0` | `True` | `8.27` | `0.00` | `8.27` |
-
-*(Cold `Dallas -> Seattle` compute includes lazy loading `6,071` stations from SQLite into the module-level array cache; subsequent warm compute is `30–54 ms` excluding the upstream ORS call. In a 15-call interleaved LA->NY benchmark, default ORS directions had a `4,123.4 ms` median across `2.7–5.9 s` runs.)*
+| Route | Status | Dist (mi) | Stops | Total Cost | External Calls | Cached | Provider Range (ms) | Compute (ms) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `Dallas, TX -> Seattle, WA` (cold) | `200` | `2116.20` | `9` | `$496.63` | `1` | `False` | `2457.9–37422.6` | `115.5–144.4` |
+| `Miami, FL -> Los Angeles, CA` | `200` | `2743.18` | `13` | `$632.18` | `1` | `False` | `3465.9–12614.2` | `45.2–55.0` |
+| `New York, NY -> Boston, MA` | `200` | `217.00` | `0` | `$0.00` | `1` | `False` | `1804.6–28709.2` | `28.1–143.8` |
+| `Dallas, TX -> Seattle, WA` (repeat) | `200` | `2116.20` | `9` | `$496.63` | `0` | `True` | `0.0` | `6.9–13.4` |
 
 ---
 
-## Assumptions & Limitations
+## Modelling Choices and Limitations
 
-### Assumptions
-- **Free full starting tank (`500` mi default, unbilled):** Only fuel purchased *along the route* is billed so a 217-mile trip (`NY -> Boston`) costs `$0.00` and requires `0` stops; `initial_fuel_miles` can be overridden (`0..500`).
-- **Empty tank on arrival:** The vehicle buys no excess fuel beyond `total_miles`.
-- **Vehicle constants:** `500` mi range, `10` MPG (`VEHICLE_MAX_RANGE_MILES`, `VEHICLE_MPG`).
-- **Corridor acceptance:** `offset_miles <= max(5, station.uncertainty_miles)` after `0.25`-mile route densification.
-- **Snap radius:** `5,000` m (`radiuses: [5000, 5000]`) so coastal Census city centroids (e.g., Boston Harbor) snap to the nearest road without failing.
-- **Dedupe rule:** Lowest `Retail Price` per OPIS ID, then lowest price per normalized `(address, city, state)`.
-- **Cache & throttling:** `24h` (`86400s`) `RouteCache` TTL; `30/min` `AnonRateThrottle`.
+### Modelling Choices
+- **Greedy small-stop behaviour:** The optimizer buys *only* enough fuel to reach the next strictly cheaper station within `500` miles, so cost-optimal plans can contain many small top-up stops whenever cheaper prices lie ahead.
+- **No off-route detour fuel:** Detour distance/fuel to stations offset from the highway is not modelled; candidate stations are accepted within `max(5, station.uncertainty_miles)` miles of the densified route (up to `12` miles for large city centroids).
+- **Zero-fuel start edge case:** `initial_fuel_miles=0` is infeasible (`422 infeasible_route`) unless a corridor station sits at mile `0` (within `0.05` mi tolerance).
+- **Free starting tank:** Starting fuel (`initial_fuel_miles`, `500` mi default) is unbilled so short trips within range (e.g., `NY -> Boston`, `217` mi) cost `$0.00` with `0` stops.
+- **5 km ORS road-snap radius:** Requests pass `radiuses: [5000, 5000]` so coastal Census city centroids (e.g., Boston Harbor) snap to the nearest drivable road.
+- **Dedupe, cache, and vehicle parameters:** `500` mi range, `10` MPG, lowest retail price per OPIS ID then per normalized `(address, city, state)`, `24h` (`86400s`) `RouteCache` TTL, `30/min` `AnonRateThrottle`, and `30s` `ROUTING_TIMEOUT_SECONDS` (retries once on `5xx`/connection errors, never on timeouts or `4xx`).
 
 ### Limitations
-- **Approximate highway coordinates:** `90.27%` of stations use city/MCD centroids (`<= 12` mi uncertainty); actual exit ramps may be several miles from the centroid.
+- **Approximate highway coordinates:** `90.27%` (`5,624`) of stations use city/MCD centroids (`<= 12` mi uncertainty); actual exit ramps may be several miles from the centroid.
 - **Excluded stations:** `159` stations (`2.55%`) in unincorporated exits or ambiguous townships could not be reliably geocoded and are excluded.
-- **Static OPIS snapshot:** Fuel prices come from the static assessment CSV with no live availability, station hours, or diesel/gas grade split.
+- **Static OPIS snapshot:** Fuel prices come from the static assessment CSV with no live availability, station hours, or fuel-grade split.
 - **US bounding check:** Coordinate bounds (`lat,lng`) use generous rectangles covering CONUS, Alaska, and Hawaii (southern Ontario coordinates near the border can fall inside the CONUS rectangle).
 
 ---
@@ -229,7 +229,7 @@ Verified against an independent exhaustive dynamic program over `(station_idx, i
 ```powershell
 .\.venv\Scripts\ruff.exe check .
 .\.venv\Scripts\ruff.exe format --check .
-.\.venv\Scripts\pytest.exe -v                 # 46 mocked/unit/API tests (skips @pytest.mark.live)
+.\.venv\Scripts\pytest.exe -v                 # 47 mocked/unit/API tests (skips @pytest.mark.live)
 .\.venv\Scripts\pytest.exe -v -m live         # Opt-in live ORS pytest smoke test
 .\.venv\Scripts\python.exe scripts\smoke_live.py  # Live 4-route + verify_plan + quality report
 ```
