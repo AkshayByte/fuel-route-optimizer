@@ -21,6 +21,7 @@ from fuel.services.routing import (
     RoutingProviderError,
     RoutingTimeout,
 )
+from fuel.services.verify import verify_plan
 
 
 @pytest.fixture(autouse=True)
@@ -150,7 +151,9 @@ def test_post_route_dallas_to_seattle_and_cached_repeat() -> None:
         )
 
     assert resp1.status_code == 200
+    assert "X-Request-ID" in resp1
     body1 = resp1.json()
+    verify_plan(body1, range_miles=500.0, mpg=10.0, initial_fuel_miles=500.0)
     assert mock_provider.get_route.call_count == 1
     assert mock_provider.geocode_us.call_count == 0
 
@@ -159,10 +162,13 @@ def test_post_route_dallas_to_seattle_and_cached_repeat() -> None:
     assert body1["route"]["distance_miles"] == 2100.0
     assert body1["route"]["geometry"]["type"] == "LineString"
     assert body1["geojson"]["type"] == "FeatureCollection"
+    # geojson only carries Point features; route LineString lives once in route.geometry
+    assert all(f["geometry"]["type"] == "Point" for f in body1["geojson"]["features"])
     assert body1["meta"]["external_calls"] == 1
     assert body1["meta"]["cached"] is False
     assert body1["assumptions"]["initial_fuel_is_free"] is True
     assert body1["assumptions"]["arrives_with_empty_tank"] is True
+    assert any("approximate (city-centroid) locations" in note for note in body1["notes"])
 
     stops = body1["fuel_stops"]
     assert len(stops) >= 3
@@ -183,13 +189,14 @@ def test_post_route_dallas_to_seattle_and_cached_repeat() -> None:
     assert "text/html" in map_resp["Content-Type"]
     html = map_resp.content.decode("utf-8")
     assert "ROUTE_GEOJSON" in html
+    assert '"LineString"' in html
     assert "leaflet.min.js" in html
 
-    # Repeat identical request -> 0 provider calls, cached=True, identical payload except meta
+    # Repeat request with different casing/spacing -> 0 provider calls, cached=True, updated inputs
     with patch("fuel.views.get_routing_provider", return_value=mock_provider):
         resp2 = client.post(
             "/api/route/",
-            {"start": "Dallas, TX", "finish": "Seattle, WA"},
+            {"start": "dallas,tx", "finish": "seattle,wa"},
             format="json",
         )
     assert resp2.status_code == 200
@@ -197,9 +204,15 @@ def test_post_route_dallas_to_seattle_and_cached_repeat() -> None:
     assert mock_provider.get_route.call_count == 1
     assert body2["meta"]["cached"] is True
     assert body2["meta"]["external_calls"] == 0
+    assert body2["start"]["input"] == "dallas,tx"
+    assert body2["finish"]["input"] == "seattle,wa"
 
-    body1_no_meta = {k: v for k, v in body1.items() if k != "meta"}
-    body2_no_meta = {k: v for k, v in body2.items() if k != "meta"}
+    body1_no_meta = {
+        k: v for k, v in body1.items() if k not in {"meta", "start", "finish", "geojson"}
+    }
+    body2_no_meta = {
+        k: v for k, v in body2.items() if k not in {"meta", "start", "finish", "geojson"}
+    }
     assert body1_no_meta == body2_no_meta
 
 
@@ -235,9 +248,13 @@ def test_get_variant_short_route_and_initial_fuel_variants() -> None:
         resp_full = client.get("/api/route/", {"start": "Dallas, TX", "finish": "Austin, TX"})
     assert resp_full.status_code == 200
     body_full = resp_full.json()
+    verify_plan(body_full, range_miles=500.0, mpg=10.0, initial_fuel_miles=500.0)
     assert body_full["fuel_stops"] == []
     assert body_full["totals"]["total_fuel_cost"] == "0.00"
     assert body_full["totals"]["total_gallons_consumed"] == 19.5
+    assert body_full["notes"] == [
+        "Route (195 mi) is within the starting range (500 mi); no fuel purchase needed."
+    ]
 
     # With initial_fuel_miles=0 and first station at ~95 mi -> infeasible (422)
     with patch("fuel.views.get_routing_provider", return_value=mock_provider):
@@ -271,6 +288,7 @@ def test_get_variant_short_route_and_initial_fuel_variants() -> None:
         )
     assert resp_zero_ok.status_code == 200
     body_zero = resp_zero_ok.json()
+    verify_plan(body_zero, range_miles=500.0, mpg=10.0, initial_fuel_miles=0.0)
     assert len(body_zero["fuel_stops"]) == 1
     assert Decimal(body_zero["totals"]["total_fuel_cost"]) > Decimal("0.00")
 
@@ -365,6 +383,18 @@ def test_error_mapping_400_404_422_429_502_504() -> None:
         )
     assert r_429.status_code == 429
     assert r_429.json()["error"]["code"] == "throttled"
+    assert "X-Request-ID" in r_429
+
+    # 500 catch-all internal_error without leaking traceback
+    with patch("fuel.views.plan_route", side_effect=RuntimeError("secret-db-crash")):
+        r_500 = client.post(
+            "/api/route/", {"start": "Dallas, TX", "finish": "Seattle, WA"}, format="json"
+        )
+    assert r_500.status_code == 500
+    assert r_500.json()["error"]["code"] == "internal_error"
+    assert "secret-db-crash" not in r_500.content.decode("utf-8")
+    assert "Traceback" not in r_500.content.decode("utf-8")
+    assert "X-Request-ID" in r_500
 
 
 @pytest.mark.django_db
