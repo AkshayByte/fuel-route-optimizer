@@ -11,10 +11,11 @@ from django.core.management import call_command
 
 from fuel.management.commands.geocode_stations import geocode_stations_csv
 from fuel.management.commands.import_geocoded import import_geocoded_csv
+from fuel.management.commands.load_county_subdivisions import import_subdivisions
 from fuel.management.commands.load_places import import_places, parse_gazetteer_places
 from fuel.management.commands.load_stations import clean_stations_csv
-from fuel.models import GeocodeQuality, Place, Station
-from fuel.services.normalization import normalize_place_name
+from fuel.models import CountySubdivision, GeocodeQuality, Place, Station
+from fuel.services.normalization import normalize_place_name, normalize_subdivision_name
 
 
 def test_normalize_place_name_strips_suffixes_and_casefolds() -> None:
@@ -538,11 +539,17 @@ def test_location_uncertainty_exact_centroid_and_cap(tmp_path: Path) -> None:
 
 @pytest.mark.django_db
 def test_bootstrap_data_idempotent_on_fixtures(tmp_path: Path) -> None:
-    """bootstrap_data runs migrate, load_places, and import_geocoded idempotently."""
+    """bootstrap_data runs migrate, load_places, load_county_subdivisions, and import_geocoded."""
     gaz_path = tmp_path / "gaz.txt"
     gaz_path.write_text(
         "USPS|GEOID|NAME|LSAD|FUNCSTAT|ALAND|ALAND_SQMI|INTPTLAT|INTPTLONG\n"
         "TX|4819000|Dallas city|25|A|880000000|339.7|32.7935|-96.7667\n",
+        encoding="utf-8",
+    )
+    cousub_path = tmp_path / "cousub.txt"
+    cousub_path.write_text(
+        "USPS|GEOID|NAME|FUNCSTAT|ALAND|ALAND_SQMI|INTPTLAT|INTPTLONG\n"
+        "NJ|3400342750|Mahwah township|A|66500000|25.67|41.088|-74.165\n",
         encoding="utf-8",
     )
     geocoded_csv = tmp_path / "stations_geocoded.csv"
@@ -578,9 +585,115 @@ def test_bootstrap_data_idempotent_on_fixtures(tmp_path: Path) -> None:
         )
         writer.writerow(["101", "Ghost", "Nowhere", "Unknown", "TX", "3.299", "", "", "failed", ""])
 
-    call_command("bootstrap_data", places_path=gaz_path, geocoded_path=geocoded_csv, verbosity=0)
-    call_command("bootstrap_data", places_path=gaz_path, geocoded_path=geocoded_csv, verbosity=0)
+    call_command(
+        "bootstrap_data",
+        places_path=gaz_path,
+        cousubs_path=cousub_path,
+        geocoded_path=geocoded_csv,
+        verbosity=0,
+    )
+    call_command(
+        "bootstrap_data",
+        places_path=gaz_path,
+        cousubs_path=cousub_path,
+        geocoded_path=geocoded_csv,
+        verbosity=0,
+    )
 
     assert Place.objects.count() == 1
+    assert CountySubdivision.objects.count() == 1
     assert Station.objects.count() == 1
     assert Station.objects.get(opis_id=100).uncertainty_miles == pytest.approx(0.5)
+
+
+@pytest.mark.django_db
+def test_county_subdivision_unambiguous_ambiguous_fallback_order_and_reuse(tmp_path: Path) -> None:
+    """Verify MCD suffix normalization, unambiguous vs ambiguous MCD, fallback order, and reuse."""
+    assert normalize_subdivision_name("Mahwah township") == "mahwah"
+    assert normalize_subdivision_name("Autaugaville CCD") == "autaugaville"
+    assert normalize_subdivision_name("North Aroostook UT") == "north aroostook"
+    assert normalize_subdivision_name("Oak Precinct") == "oak"
+
+    cousub_path = tmp_path / "cousub.txt"
+    cousub_path.write_text(
+        "\n".join(
+            [
+                "USPS|GEOID|NAME|FUNCSTAT|ALAND|ALAND_SQMI|INTPTLAT|INTPTLONG",
+                # Unambiguous NJ township (area = 4*pi sqmi -> uncertainty ~= 2.0 mi)
+                f"NJ|3400342750|Mahwah township|A|1000000|{4.0 * math.pi:.6f}|41.0880|-74.1650",
+                # Unambiguous PA township, also present in Place to verify Place wins
+                "PA|4200100001|Springfield township|A|1000000|10.0|40.1111|-75.1111",
+                # Ambiguous PA township: appears twice in PA
+                "PA|4200100002|Liberty township|A|1000000|15.0|40.2000|-77.2000",
+                "PA|4200100003|Liberty township|A|2000000|20.0|41.3000|-78.3000",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    sub_stats = import_subdivisions(cousub_path)
+    assert sub_stats.unambiguous_names == 2
+    assert sub_stats.ambiguous_names == 1
+    assert CountySubdivision.objects.get(name="liberty", state="PA").is_ambiguous is True
+
+    # Place entry for Springfield, PA has different coords from Springfield township
+    Place.objects.create(
+        name="springfield", state="PA", lat=39.9300, lng=-75.3200, aland_sqmi=4.0 * math.pi
+    )
+
+    clean_csv = tmp_path / "clean.csv"
+    geocoded_csv = tmp_path / "geocoded.csv"
+    _write_clean_csv(
+        clean_csv,
+        [
+            # 1: Census Exact match -> stays exact (0.5 mi)
+            ["1", "ExactOne", "100 Main St", "Springfield", "PA", "3.100"],
+            # 2: No_Match, exists in BOTH Place and MCD -> Place wins (39.93, -75.32)
+            ["2", "PlaceWins", "I-95", "Springfield", "PA", "3.200"],
+            # 3: No_Match, unambiguous MCD (Mahwah, NJ) -> resolves via MCD (41.088, -74.165)
+            ["3", "UnambigMCD", "Rt 17", "Mahwah", "NJ", "3.300"],
+            # 4: No_Match, ambiguous MCD (Liberty, PA) -> stays failed
+            ["4", "AmbigMCD", "US-15", "Liberty", "PA", "3.400"],
+        ],
+    )
+    mock_resp = "\n".join(
+        [
+            '"1","100 Main St, Springfield, PA, ","Match","Exact",'
+            '"100 MAIN ST, SPRINGFIELD, PA, 19064","-75.3200,39.9300","1","L"',
+            '"2","I-95, Springfield, PA, ","No_Match"',
+            '"3","Rt 17, Mahwah, NJ, ","No_Match"',
+            '"4","US-15, Liberty, PA, ","No_Match"',
+        ]
+    )
+    with patch(
+        "fuel.management.commands.geocode_stations.requests.post",
+        return_value=_mock_post_response(mock_resp),
+    ):
+        stats = geocode_stations_csv(clean_csv, geocoded_csv, sleep_fn=lambda _: None)
+
+    assert stats.exact == 1
+    assert stats.city_centroid == 2
+    assert stats.failed == 1
+
+    with geocoded_csv.open("r", encoding="utf-8", newline="") as handle:
+        by_id = {row["opis_id"]: row for row in csv.DictReader(handle)}
+
+    assert by_id["1"]["geocode_quality"] == "exact"
+    assert float(by_id["1"]["uncertainty_miles"]) == pytest.approx(0.5)
+    # Place wins over MCD
+    assert by_id["2"]["geocode_quality"] == "city_centroid"
+    assert float(by_id["2"]["lat"]) == pytest.approx(39.9300)
+    # Unambiguous MCD resolves with uncertainty ~= 2.0
+    assert by_id["3"]["geocode_quality"] == "city_centroid"
+    assert float(by_id["3"]["lat"]) == pytest.approx(41.0880)
+    assert float(by_id["3"]["uncertainty_miles"]) == pytest.approx(2.0, abs=1e-3)
+    # Ambiguous MCD stays failed
+    assert by_id["4"]["geocode_quality"] == "failed"
+
+    # Verify --reuse-census makes 0 requests.post calls and preserves exact + re-runs fallback
+    with patch("fuel.management.commands.geocode_stations.requests.post") as mock_no_call:
+        reused_stats = geocode_stations_csv(clean_csv, geocoded_csv, reuse_census=True)
+    assert mock_no_call.call_count == 0
+    assert reused_stats.exact == 1
+    assert reused_stats.city_centroid == 2
+    assert reused_stats.failed == 1

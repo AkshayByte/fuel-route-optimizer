@@ -59,16 +59,19 @@ def discover_gazetteer_file(data_dir: Path) -> Path:
     return candidates[0]
 
 
-def detect_gazetteer_delimiter(header_line: str) -> str:
+def detect_gazetteer_delimiter(
+    header_line: str,
+    required_columns: frozenset[str] = REQUIRED_GAZETTEER_COLUMNS,
+) -> str:
     """Detect '|' or '\\t' delimiter from header line, failing loudly if columns are missing."""
     stripped_line = header_line.rstrip("\r\n")
     for delimiter in ("|", "\t"):
         columns = {col.strip() for col in stripped_line.split(delimiter) if col.strip()}
-        if REQUIRED_GAZETTEER_COLUMNS.issubset(columns):
+        if required_columns.issubset(columns):
             return delimiter
     raise ValueError(
         "Could not detect Gazetteer delimiter ('|' or '\\t') with required columns "
-        f"{sorted(REQUIRED_GAZETTEER_COLUMNS)} from header: {stripped_line!r}"
+        f"{sorted(required_columns)} from header: {stripped_line!r}"
     )
 
 

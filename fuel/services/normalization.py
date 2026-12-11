@@ -143,11 +143,29 @@ _PLACE_SUFFIXES: tuple[str, ...] = (
     "gore",
 )
 
+_MCD_SUFFIXES: tuple[str, ...] = (
+    "census county division",
+    "unorganized territory",
+    "barrio-pueblo",
+    "precinct",
+    "district",
+    "subarea",
+    "barrio",
+    "ccd",
+    "ut",
+) + _PLACE_SUFFIXES
+
 _PARENTHETICAL_RE = re.compile(r"\s*\([^)]*\)\s*$")
 _LEADING_TYPE_RE = re.compile(r"^(?:town|city|village|borough)\s+of\s+", re.IGNORECASE)
 _PUNCT_TO_SPACE_RE = re.compile(r"[-/.,']+")
 _SUFFIX_RE = re.compile(
     r"\s+(?:" + "|".join(re.escape(suffix) for suffix in _PLACE_SUFFIXES) + r")$",
+    re.IGNORECASE,
+)
+_MCD_SUFFIX_RE = re.compile(
+    r"\s+(?:"
+    + "|".join(re.escape(suffix) for suffix in sorted(_MCD_SUFFIXES, key=len, reverse=True))
+    + r")$",
     re.IGNORECASE,
 )
 
@@ -172,12 +190,12 @@ def normalize_text(value: str) -> str:
     return normalize_whitespace(value).casefold()
 
 
-def normalize_place_name(name: str) -> str:
-    """Normalize a US place name across Census Gazetteer and street-CSV conventions."""
+def _normalize_name_with_suffix_re(name: str, suffix_re: re.Pattern[str]) -> str:
+    """Strip parentheticals, suffixes matching suffix_re, prefixes, punctuation, and abbrevs."""
     cleaned = normalize_whitespace(name)
     cleaned = _PARENTHETICAL_RE.sub("", cleaned).strip()
     while True:
-        updated = _SUFFIX_RE.sub("", cleaned).strip()
+        updated = suffix_re.sub("", cleaned).strip()
         if updated == cleaned:
             break
         cleaned = updated
@@ -188,6 +206,16 @@ def normalize_place_name(name: str) -> str:
         for token in normalize_whitespace(cleaned).casefold().split()
     ]
     return " ".join(tokens)
+
+
+def normalize_place_name(name: str) -> str:
+    """Normalize a US place name across Census Gazetteer and street-CSV conventions."""
+    return _normalize_name_with_suffix_re(name, _SUFFIX_RE)
+
+
+def normalize_subdivision_name(name: str) -> str:
+    """Normalize a US Census county subdivision (MCD/CCD) name."""
+    return _normalize_name_with_suffix_re(name, _MCD_SUFFIX_RE)
 
 
 def extract_consolidated_primary_name(

@@ -14,8 +14,12 @@ import requests
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 
-from fuel.models import GeocodeQuality, Place
-from fuel.services.normalization import haversine_miles, normalize_place_name
+from fuel.models import CountySubdivision, GeocodeQuality, Place
+from fuel.services.normalization import (
+    haversine_miles,
+    normalize_place_name,
+    normalize_subdivision_name,
+)
 
 CENSUS_BATCH_URL = "https://geocoding.geo.census.gov/geocoder/locations/addressbatch"
 CENSUS_BENCHMARK = "Public_AR_Current"
@@ -176,33 +180,91 @@ def _centroid_uncertainty_miles(aland_sqmi: float) -> float:
     return min(radius, float(settings.CENTROID_UNCERTAINTY_CAP_MILES))
 
 
+CentroidTuple = tuple[float, float, float]
+
+
+def _build_place_index() -> tuple[
+    dict[tuple[str, str], CentroidTuple],
+    dict[tuple[str, str], CentroidTuple],
+]:
+    centroids: dict[tuple[str, str], CentroidTuple] = {}
+    nospace: dict[tuple[str, str], CentroidTuple] = {}
+    for name, state, lat, lng, aland_sqmi in Place.objects.values_list(
+        "name", "state", "lat", "lng", "aland_sqmi"
+    ):
+        val = (lat, lng, aland_sqmi)
+        centroids[(name, state)] = val
+        ns_key = (name.replace(" ", ""), state)
+        if ns_key not in nospace or aland_sqmi > nospace[ns_key][2]:
+            nospace[ns_key] = val
+    return centroids, nospace
+
+
+def _build_cousub_index() -> tuple[
+    dict[tuple[str, str], CentroidTuple],
+    dict[tuple[str, str], CentroidTuple | None],
+]:
+    centroids: dict[tuple[str, str], CentroidTuple] = {}
+    nospace: dict[tuple[str, str], CentroidTuple | None] = {}
+    for name, state, lat, lng, aland_sqmi in CountySubdivision.objects.filter(
+        is_ambiguous=False
+    ).values_list("name", "state", "lat", "lng", "aland_sqmi"):
+        val = (lat, lng, aland_sqmi)
+        centroids[(name, state)] = val
+        ns_key = (name.replace(" ", ""), state)
+        if ns_key in nospace:
+            # Two distinct subdivisions collapse to the same spaceless key -> treat as ambiguous.
+            nospace[ns_key] = None
+        else:
+            nospace[ns_key] = val
+    return centroids, nospace
+
+
 def _lookup_centroid(
     city: str,
     state: str,
-    centroids: dict[tuple[str, str], tuple[float, float, float]],
-    nospace_centroids: dict[tuple[str, str], tuple[float, float, float]],
-) -> tuple[float, float, float] | None:
-    """Look up Gazetteer centroid by normalized (city, state), then space-collapsed fallback."""
-    normalized = normalize_place_name(city)
-    hit = centroids.get((normalized, state))
-    if hit is not None:
-        return hit
-    return nospace_centroids.get((normalized.replace(" ", ""), state))
+    place_centroids: dict[tuple[str, str], CentroidTuple],
+    place_nospace: dict[tuple[str, str], CentroidTuple],
+    cousub_centroids: dict[tuple[str, str], CentroidTuple],
+    cousub_nospace: dict[tuple[str, str], CentroidTuple | None],
+) -> tuple[CentroidTuple | None, CentroidTuple | None]:
+    """Return (place_centroid, fallback_centroid) via Place -> unambiguous MCD."""
+    norm_place = normalize_place_name(city)
+    place_hit = place_centroids.get((norm_place, state))
+    if place_hit is None:
+        place_hit = place_nospace.get((norm_place.replace(" ", ""), state))
+    if place_hit is not None:
+        return place_hit, place_hit
+
+    norm_sub = normalize_subdivision_name(city)
+    sub_hit = cousub_centroids.get((norm_sub, state))
+    if sub_hit is None:
+        sub_hit = cousub_nospace.get((norm_sub.replace(" ", ""), state))
+    return None, sub_hit
 
 
 def _resolve_station(
     station: CleanStationInput,
     census_result: CensusMatchResult | None,
-    centroids: dict[tuple[str, str], tuple[float, float, float]],
-    nospace_centroids: dict[tuple[str, str], tuple[float, float, float]],
+    place_centroids: dict[tuple[str, str], CentroidTuple],
+    place_nospace: dict[tuple[str, str], CentroidTuple],
+    cousub_centroids: dict[tuple[str, str], CentroidTuple],
+    cousub_nospace: dict[tuple[str, str], CentroidTuple | None],
     stats: GeocodeStationsStats,
 ) -> dict[str, str]:
-    """Apply Census result, state/distance sanity guards, and Gazetteer centroid fallback."""
-    centroid = _lookup_centroid(station.city, station.state, centroids, nospace_centroids)
+    """Apply Census result, state/distance sanity guards, and Place -> MCD centroid fallback."""
+    place_centroid, fallback_centroid = _lookup_centroid(
+        station.city,
+        station.state,
+        place_centroids,
+        place_nospace,
+        cousub_centroids,
+        cousub_nospace,
+    )
 
     def fallback_row() -> dict[str, str]:
-        if centroid is not None:
-            uncertainty = _centroid_uncertainty_miles(centroid[2])
+        if fallback_centroid is not None:
+            uncertainty = _centroid_uncertainty_miles(fallback_centroid[2])
             return {
                 "opis_id": str(station.opis_id),
                 "name": station.name,
@@ -210,8 +272,8 @@ def _resolve_station(
                 "city": station.city,
                 "state": station.state,
                 "price": station.price,
-                "lat": f"{centroid[0]:.6f}",
-                "lng": f"{centroid[1]:.6f}",
+                "lat": f"{fallback_centroid[0]:.6f}",
+                "lng": f"{fallback_centroid[1]:.6f}",
                 "geocode_quality": GeocodeQuality.CITY_CENTROID,
                 "uncertainty_miles": f"{uncertainty:.4f}",
             }
@@ -242,8 +304,10 @@ def _resolve_station(
         stats.downgrade_state_mismatch += 1
         return fallback_row()
 
-    if centroid is not None:
-        dist_miles = haversine_miles(census_result.lat, census_result.lng, centroid[0], centroid[1])
+    if place_centroid is not None:
+        dist_miles = haversine_miles(
+            census_result.lat, census_result.lng, place_centroid[0], place_centroid[1]
+        )
         is_exact = census_result.match_type == "Exact"
         threshold = EXACT_MAX_CENTROID_MILES if is_exact else NON_EXACT_MAX_CENTROID_MILES
         if dist_miles > threshold:
@@ -323,27 +387,76 @@ def _count_output_qualities(output_path: Path, stats: GeocodeStationsStats) -> N
                 ] += 1
 
 
+def _load_reused_exact(output_path: Path) -> dict[int, tuple[float, float]]:
+    if not output_path.exists():
+        raise FileNotFoundError(
+            f"Cannot reuse Census results: output CSV does not exist at {output_path}"
+        )
+    exact_by_id: dict[int, tuple[float, float]] = {}
+    with output_path.open("r", encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle):
+            if (row.get("geocode_quality") or "").strip() == GeocodeQuality.EXACT:
+                exact_by_id[int(row["opis_id"].strip())] = (
+                    float(row["lat"]),
+                    float(row["lng"]),
+                )
+    return exact_by_id
+
+
 def geocode_stations_csv(
     input_path: Path,
     output_path: Path,
     *,
     chunk_size: int = CENSUS_CHUNK_SIZE,
+    reuse_census: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> GeocodeStationsStats:
-    """Batch-geocode cleaned stations with Census API + Gazetteer fallback, resumable by ID."""
+    """Batch-geocode cleaned stations with Census API + Place/MCD fallback, resumable by ID."""
     stations = _load_clean_stations(input_path)
-    centroids: dict[tuple[str, str], tuple[float, float, float]] = {}
-    nospace_centroids: dict[tuple[str, str], tuple[float, float, float]] = {}
-    for name, state, lat, lng, aland_sqmi in Place.objects.values_list(
-        "name", "state", "lat", "lng", "aland_sqmi"
-    ):
-        val = (lat, lng, aland_sqmi)
-        centroids[(name, state)] = val
-        ns_key = (name.replace(" ", ""), state)
-        if ns_key not in nospace_centroids or aland_sqmi > nospace_centroids[ns_key][2]:
-            nospace_centroids[ns_key] = val
+    place_centroids, place_nospace = _build_place_index()
+    cousub_centroids, cousub_nospace = _build_cousub_index()
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    if reuse_census:
+        reused_exact = _load_reused_exact(output_path)
+        stats = GeocodeStationsStats(resumed_skipped=len(reused_exact))
+        resolved_rows: list[dict[str, str]] = []
+        for station in stations:
+            coords = reused_exact.get(station.opis_id)
+            if coords is not None:
+                resolved_rows.append(
+                    {
+                        "opis_id": str(station.opis_id),
+                        "name": station.name,
+                        "address": station.address,
+                        "city": station.city,
+                        "state": station.state,
+                        "price": station.price,
+                        "lat": f"{coords[0]:.6f}",
+                        "lng": f"{coords[1]:.6f}",
+                        "geocode_quality": GeocodeQuality.EXACT,
+                        "uncertainty_miles": f"{float(settings.EXACT_UNCERTAINTY_MILES):.4f}",
+                    }
+                )
+            else:
+                resolved_rows.append(
+                    _resolve_station(
+                        station,
+                        None,
+                        place_centroids,
+                        place_nospace,
+                        cousub_centroids,
+                        cousub_nospace,
+                        stats,
+                    )
+                )
+        with output_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=GEOCODED_FIELDNAMES)
+            writer.writeheader()
+            writer.writerows(resolved_rows)
+        _count_output_qualities(output_path, stats)
+        return stats
+
     done_ids = _load_existing_ids(output_path)
     if not output_path.exists() or output_path.stat().st_size == 0:
         with output_path.open("w", encoding="utf-8", newline="") as handle:
@@ -361,7 +474,13 @@ def geocode_stations_csv(
 
         resolved_rows = [
             _resolve_station(
-                station, parsed.get(station.opis_id), centroids, nospace_centroids, stats
+                station,
+                parsed.get(station.opis_id),
+                place_centroids,
+                place_nospace,
+                cousub_centroids,
+                cousub_nospace,
+                stats,
             )
             for station in chunk
         ]
@@ -398,17 +517,28 @@ class Command(BaseCommand):
             default=CENSUS_CHUNK_SIZE,
             help="Maximum rows per Census batch request (default 1000).",
         )
+        parser.add_argument(
+            "--reuse-census",
+            action="store_true",
+            help="Reuse existing exact Census coordinates in output CSV and re-run fallback only.",
+        )
 
     def handle(self, *args, **options) -> None:
         input_path: Path = options["input"]
         output_path: Path = options["output"]
         chunk_size: int = options["chunk_size"]
+        reuse_census: bool = options["reuse_census"]
 
         if not 1 <= chunk_size <= CENSUS_CHUNK_SIZE:
             raise CommandError(f"--chunk-size must be between 1 and {CENSUS_CHUNK_SIZE}")
 
         try:
-            stats = geocode_stations_csv(input_path, output_path, chunk_size=chunk_size)
+            stats = geocode_stations_csv(
+                input_path,
+                output_path,
+                chunk_size=chunk_size,
+                reuse_census=reuse_census,
+            )
         except (FileNotFoundError, RuntimeError) as exc:
             raise CommandError(str(exc)) from exc
 

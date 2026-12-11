@@ -61,6 +61,31 @@ class Place(models.Model):
         return f"{self.name}, {self.state}"
 
 
+class CountySubdivision(models.Model):
+    """Normalized US Census Gazetteer county subdivision (MCD/CCD) for unambiguous fallback."""
+
+    name = models.CharField(max_length=255)
+    state = models.CharField(max_length=2)
+    lat = models.FloatField()
+    lng = models.FloatField()
+    aland_sqmi = models.FloatField(default=0.0)
+    is_ambiguous = models.BooleanField(default=False)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["name", "state"],
+                name="fuel_cousub_name_state_uniq",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["state"], name="fuel_cousub_state_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.name}, {self.state}"
+
+
 class RouteCache(models.Model):
     """Persistent cache of computed route responses keyed by normalized start/finish."""
 
