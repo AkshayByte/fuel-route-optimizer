@@ -56,10 +56,23 @@ USE_TZ = True
 STATIC_URL = "static/"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
+ROUTE_THROTTLE_RATE = config("ROUTE_THROTTLE_RATE", default="30/min")
+ROUTE_CACHE_TTL_SECONDS = config("ROUTE_CACHE_TTL_SECONDS", default=86400, cast=int)
+
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [],
     "DEFAULT_PERMISSION_CLASSES": [],
     "UNAUTHENTICATED_USER": None,
+    "DEFAULT_RENDERER_CLASSES": [
+        "rest_framework.renderers.JSONRenderer",
+    ],
+    "DEFAULT_THROTTLE_CLASSES": [
+        "rest_framework.throttling.AnonRateThrottle",
+    ],
+    "DEFAULT_THROTTLE_RATES": {
+        "anon": ROUTE_THROTTLE_RATE,
+    },
+    "EXCEPTION_HANDLER": "fuel.views.custom_exception_handler",
 }
 
 # Routing provider settings (accept ORS_* or legacy OPENROUTESERVICE_* env names)

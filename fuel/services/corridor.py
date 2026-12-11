@@ -8,7 +8,7 @@ import numpy as np
 from django.conf import settings
 from scipy.spatial import cKDTree
 
-from fuel.models import Station
+from fuel.models import GeocodeQuality, Station
 from fuel.services.normalization import EARTH_RADIUS_MILES
 
 MAX_SEGMENT_GAP_MILES = 0.25
@@ -28,6 +28,7 @@ class StationIndex:
     ecef: np.ndarray  # shape (m, 3), unit-sphere * EARTH_RADIUS_MILES
     prices: tuple[Decimal, ...]
     uncertainties: np.ndarray
+    qualities: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,7 @@ class CorridorStation:
     offset_miles: float
     price: Decimal
     uncertainty_miles: float
+    location_precision: str = GeocodeQuality.EXACT
 
 
 _CACHE_LOCK = threading.Lock()
@@ -65,7 +67,10 @@ def latlng_to_ecef_miles(points_latlng: np.ndarray) -> np.ndarray:
 
 
 def build_station_index_from_rows(
-    rows: list[tuple[int, str, str, str, str, float, float, Decimal, float]],
+    rows: list[
+        tuple[int, str, str, str, str, float, float, Decimal, float]
+        | tuple[int, str, str, str, str, float, float, Decimal, float, str]
+    ],
 ) -> StationIndex:
     """Build a vectorized StationIndex from station tuples (pure Python/NumPy, no DB)."""
     if not rows:
@@ -80,6 +85,7 @@ def build_station_index_from_rows(
             ecef=np.empty((0, 3), dtype=np.float64),
             prices=(),
             uncertainties=np.empty(0, dtype=np.float64),
+            qualities=(),
         )
 
     ids = np.array([r[0] for r in rows], dtype=np.int64)
@@ -92,6 +98,7 @@ def build_station_index_from_rows(
     ecef = latlng_to_ecef_miles(np.column_stack((lats, lngs)))
     prices = tuple(r[7] for r in rows)
     uncertainties = np.array([r[8] for r in rows], dtype=np.float64)
+    qualities = tuple(r[9] if len(r) > 9 else GeocodeQuality.EXACT for r in rows)
     return StationIndex(
         ids=ids,
         names=names,
@@ -103,6 +110,7 @@ def build_station_index_from_rows(
         ecef=ecef,
         prices=prices,
         uncertainties=uncertainties,
+        qualities=qualities,
     )
 
 
@@ -126,6 +134,7 @@ def get_station_cache() -> StationIndex:
                     "lng",
                     "price",
                     "uncertainty_miles",
+                    "geocode_quality",
                 )
             )
             _STATION_CACHE = build_station_index_from_rows(rows)
@@ -254,6 +263,9 @@ def find_corridor_stations(
             offset_miles=float(offset),
             price=index.prices[s_idx],
             uncertainty_miles=float(index.uncertainties[s_idx]),
+            location_precision=(
+                index.qualities[s_idx] if s_idx < len(index.qualities) else GeocodeQuality.EXACT
+            ),
         )
         for s_idx, mile, offset in zip(
             accepted_station_idx, station_miles, accepted_offsets, strict=True

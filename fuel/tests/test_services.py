@@ -88,6 +88,7 @@ def test_ors_provider_success_parses_probe_fixture() -> None:
     assert call_kwargs["json"]["coordinates"] == [[-118.243683, 34.052235], [-74.005974, 40.712776]]
     assert call_kwargs["json"]["preference"] == "fastest"
     assert call_kwargs["json"]["geometry_simplify"] is True
+    assert call_kwargs["json"]["radiuses"] == [5000, 5000]
     assert call_kwargs["headers"]["Authorization"] == "secret-test-key"
 
     assert result.points.shape == (4, 2)

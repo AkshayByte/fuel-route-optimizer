@@ -14,6 +14,7 @@ METERS_PER_MILE = 1609.344
 SECONDS_PER_MINUTE = 60.0
 ORS_POLYLINE_PRECISION = 5
 ORS_UNROUTABLE_ERROR_CODES = frozenset({2009, 2010})
+ORS_SNAP_RADIUS_METERS = 5000
 DEFAULT_RETRY_BACKOFF_SECONDS = 0.25
 
 
@@ -181,6 +182,7 @@ class OpenRouteServiceProvider:
             ],
             "preference": "fastest",
             "geometry_simplify": True,
+            "radiuses": [ORS_SNAP_RADIUS_METERS, ORS_SNAP_RADIUS_METERS],
         }
         response = self._request_with_single_retry("POST", url, json_body=payload)
         try:
