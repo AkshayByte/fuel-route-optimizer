@@ -86,8 +86,8 @@ def test_ors_provider_success_parses_probe_fixture() -> None:
     call_kwargs = session.request.call_args.kwargs
     assert call_kwargs["url"] == "https://api.heigit.org/openrouteservice/v2/directions/driving-car"
     assert call_kwargs["json"]["coordinates"] == [[-118.243683, 34.052235], [-74.005974, 40.712776]]
-    assert call_kwargs["json"]["preference"] == "fastest"
-    assert call_kwargs["json"]["geometry_simplify"] is True
+    assert "preference" not in call_kwargs["json"]
+    assert "geometry_simplify" not in call_kwargs["json"]
     assert call_kwargs["json"]["radiuses"] == [5000, 5000]
     assert call_kwargs["headers"]["Authorization"] == "secret-test-key"
 
@@ -116,8 +116,8 @@ def test_ors_provider_retries_once_on_5xx_then_succeeds() -> None:
     assert result.distance_miles > 2700.0
 
 
-def test_ors_provider_timeout_raises_routing_timeout_after_one_retry() -> None:
-    """Provider retries once on Timeout, then raises RoutingTimeout."""
+def test_ors_provider_timeout_never_retries_and_raises_routing_timeout() -> None:
+    """Provider never retries on Timeout, failing fast with RoutingTimeout (1 call)."""
     session = MagicMock()
     session.request.side_effect = requests.Timeout("timed out")
     provider = OpenRouteServiceProvider(
@@ -128,7 +128,25 @@ def test_ors_provider_timeout_raises_routing_timeout_after_one_retry() -> None:
     )
     with pytest.raises(RoutingTimeout):
         provider.get_route((34.05, -118.24), (40.71, -74.00))
+    assert session.request.call_count == 1
+
+
+def test_ors_provider_retries_once_on_connection_error_then_succeeds() -> None:
+    """Provider retries once on ConnectionError and succeeds on the second attempt."""
+    session = MagicMock()
+    session.request.side_effect = [
+        requests.ConnectionError("reset by peer"),
+        _mock_http_response(200, REAL_ORS_PROBE_PAYLOAD),
+    ]
+    provider = OpenRouteServiceProvider(
+        api_key="k",
+        base_url="https://api.heigit.org",
+        session=session,
+        sleep_fn=lambda _: None,
+    )
+    result = provider.get_route((34.05, -118.24), (40.71, -74.00))
     assert session.request.call_count == 2
+    assert result.distance_miles > 2700.0
 
 
 @pytest.mark.parametrize("status_code", [401, 403, 429])

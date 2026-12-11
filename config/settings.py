@@ -87,7 +87,7 @@ ORS_BASE_URL = (
     if "api.openrouteservice.org" in _RAW_ORS_BASE_URL
     else _RAW_ORS_BASE_URL
 )
-ROUTING_TIMEOUT_SECONDS = config("ROUTING_TIMEOUT_SECONDS", default=10, cast=int)
+ROUTING_TIMEOUT_SECONDS = config("ROUTING_TIMEOUT_SECONDS", default=30, cast=int)
 
 # Vehicle and corridor domain constants
 VEHICLE_MAX_RANGE_MILES = config("VEHICLE_MAX_RANGE_MILES", default=500, cast=float)

@@ -28,16 +28,15 @@ def points_to_geojson_line(points: np.ndarray) -> dict[str, Any]:
 def build_route_geojson(
     start: dict[str, Any],
     finish: dict[str, Any],
-    line_geometry: dict[str, Any],
     fuel_stops: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Build a GeoJSON FeatureCollection with route LineString, endpoints, and fuel stops."""
+    """Build a GeoJSON FeatureCollection with start, finish, and fuel_stop Point features.
+
+    The route LineString lives once in ``payload["route"]["geometry"]`` to avoid
+    duplicating ~2,000 coordinates in the JSON response; ``render_route_map_html``
+    combines both when serving the Leaflet page.
+    """
     features: list[dict[str, Any]] = [
-        {
-            "type": "Feature",
-            "geometry": line_geometry,
-            "properties": {"role": "route"},
-        },
         {
             "type": "Feature",
             "geometry": {
@@ -105,7 +104,25 @@ def _safe_json_for_script(value: Any) -> str:
 
 def render_route_map_html(payload: dict[str, Any]) -> str:
     """Render a self-contained Leaflet + OpenStreetMap HTML page from a cached route payload."""
-    geojson_json = _safe_json_for_script(payload["geojson"])
+    base_geojson = payload["geojson"]
+    has_route_feature = any(
+        (f.get("properties") or {}).get("role") == "route" for f in base_geojson.get("features", [])
+    )
+    if has_route_feature:
+        map_geojson = base_geojson
+    else:
+        map_geojson = {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "geometry": payload["route"]["geometry"],
+                    "properties": {"role": "route"},
+                },
+                *base_geojson.get("features", []),
+            ],
+        }
+    geojson_json = _safe_json_for_script(map_geojson)
     summary_json = _safe_json_for_script(
         {
             "start_label": payload["start"]["label"],

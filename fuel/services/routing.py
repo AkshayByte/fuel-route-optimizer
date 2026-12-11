@@ -122,7 +122,7 @@ class OpenRouteServiceProvider:
         json_body: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
     ) -> requests.Response:
-        """Execute an HTTP request, retrying ONCE on timeout, connection error, or 5xx."""
+        """Execute an HTTP request, retrying ONCE only on 5xx or connection errors."""
         headers = self._headers()
         for attempt in range(2):
             try:
@@ -135,9 +135,7 @@ class OpenRouteServiceProvider:
                     timeout=self._timeout,
                 )
             except requests.Timeout as exc:
-                if attempt == 0:
-                    self._sleep(self._retry_backoff)
-                    continue
+                # Never retry timeouts; fail fast with 504.
                 raise RoutingTimeout("Routing provider request timed out.") from exc
             except requests.RequestException as exc:
                 if attempt == 0:
@@ -180,8 +178,6 @@ class OpenRouteServiceProvider:
                 [start[1], start[0]],
                 [finish[1], finish[0]],
             ],
-            "preference": "fastest",
-            "geometry_simplify": True,
             "radiuses": [ORS_SNAP_RADIUS_METERS, ORS_SNAP_RADIUS_METERS],
         }
         response = self._request_with_single_retry("POST", url, json_body=payload)
