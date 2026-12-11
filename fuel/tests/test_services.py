@@ -86,6 +86,8 @@ def test_ors_provider_success_parses_probe_fixture() -> None:
     call_kwargs = session.request.call_args.kwargs
     assert call_kwargs["url"] == "https://api.heigit.org/openrouteservice/v2/directions/driving-car"
     assert call_kwargs["json"]["coordinates"] == [[-118.243683, 34.052235], [-74.005974, 40.712776]]
+    assert call_kwargs["json"]["preference"] == "fastest"
+    assert call_kwargs["json"]["geometry_simplify"] is True
     assert call_kwargs["headers"]["Authorization"] == "secret-test-key"
 
     assert result.points.shape == (4, 2)
@@ -161,6 +163,39 @@ def test_ors_provider_unroutable_raises_no_route_found_without_retry() -> None:
     with pytest.raises(NoRouteFound):
         provider.get_route((34.05, -118.24), (40.71, -74.00))
     assert session.request.call_count == 1
+
+
+def test_ors_provider_geocode_us_passes_layers_and_returns_label() -> None:
+    """Pelias fallback restricts to USA and street/venue/locality layers and preserves label."""
+    session = MagicMock()
+    session.request.return_value = _mock_http_response(
+        200,
+        {
+            "features": [
+                {
+                    "geometry": {"type": "Point", "coordinates": [-77.036548, 38.897473]},
+                    "properties": {
+                        "layer": "address",
+                        "country_a": "USA",
+                        "label": "1600 Pennsylvania Avenue NW, Washington, DC, USA",
+                    },
+                }
+            ]
+        },
+    )
+    provider = OpenRouteServiceProvider(
+        api_key="k",
+        base_url="https://api.heigit.org",
+        session=session,
+    )
+    place = provider.geocode_us("1600 Pennsylvania Ave NW, Washington, DC")
+    assert place is not None
+    assert place.label == "1600 Pennsylvania Avenue NW, Washington, DC, USA"
+    assert place.country_code == "USA"
+    params = session.request.call_args.kwargs["params"]
+    assert params["boundary.country"] == "USA"
+    assert params["layers"] == "address,street,venue,locality"
+    assert params["size"] == 1
 
 
 @pytest.mark.django_db
@@ -296,6 +331,50 @@ def test_corridor_straight_route_uncertainty_and_mile_marker() -> None:
     assert matches[0].offset_miles == pytest.approx(3.0, abs=0.05)
     assert matches[1].offset_miles == pytest.approx(8.0, abs=0.05)
     assert matches[0].mile == pytest.approx(true_miles / 2.0, abs=1.0)
+
+
+def test_corridor_sparse_route_densifies_and_matches_midpoint() -> None:
+    """Sparse route (20-mile gaps) densifies to <=0.25 mi so midpoint stations match accurately."""
+    # 5 points, ~20 miles apart along lat=35.0 (total ~80 miles)
+    total_miles = 80.0
+    d_lng_total = math.degrees(total_miles / (EARTH_RADIUS_MILES * math.cos(math.radians(35.0))))
+    lngs = np.linspace(-100.0, -100.0 + d_lng_total, 5)
+    route_points = np.column_stack((np.full_like(lngs, 35.0), lngs))
+
+    # Middle of segment 1 (between mile 20 and mile 40) is mile 30 (t = 3/8 of total)
+    mid_seg_lng = -100.0 + (3.0 / 8.0) * d_lng_total
+    index = build_station_index_from_rows(
+        [
+            (
+                101,
+                "MidSeg3mi",
+                "a",
+                "c",
+                "OK",
+                35.0 + _offset_lat_for_miles(3.0),
+                mid_seg_lng,
+                Decimal("3.0"),
+                0.5,
+            ),
+            (
+                102,
+                "MidSeg8mi",
+                "a",
+                "c",
+                "OK",
+                35.0 + _offset_lat_for_miles(8.0),
+                mid_seg_lng,
+                Decimal("3.0"),
+                0.5,
+            ),
+        ]
+    )
+    matches = find_corridor_stations(
+        route_points, total_distance_miles=total_miles, corridor_miles=5.0, station_index=index
+    )
+    assert [m.station_id for m in matches] == [101]
+    assert matches[0].offset_miles == pytest.approx(3.0, abs=0.05)
+    assert matches[0].mile == pytest.approx(30.0, abs=1.0)
 
 
 def test_corridor_long_diagonal_25n_to_48n_no_latitude_distortion() -> None:

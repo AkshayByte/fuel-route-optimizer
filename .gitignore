@@ -14,5 +14,7 @@ db.sqlite3-journal
 
 # Logs & OS artifacts
 *.log
+*.dump
+output.txt
 .DS_Store
 Thumbs.db

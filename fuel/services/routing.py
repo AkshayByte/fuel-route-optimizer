@@ -178,7 +178,9 @@ class OpenRouteServiceProvider:
             "coordinates": [
                 [start[1], start[0]],
                 [finish[1], finish[0]],
-            ]
+            ],
+            "preference": "fastest",
+            "geometry_simplify": True,
         }
         response = self._request_with_single_retry("POST", url, json_body=payload)
         try:
@@ -212,11 +214,12 @@ class OpenRouteServiceProvider:
         )
 
     def geocode_us(self, text: str) -> GeocodedPlace | None:
-        """Query HeiGIT Pelias geocoder restricted to USA with size=1."""
+        """Query HeiGIT Pelias geocoder restricted to USA street/venue/locality layers."""
         url = f"{self._base_root}/pelias/v1/search"
         params = {
             "text": text,
             "boundary.country": "USA",
+            "layers": "address,street,venue,locality",
             "size": 1,
         }
         response = self._request_with_single_retry("GET", url, params=params)

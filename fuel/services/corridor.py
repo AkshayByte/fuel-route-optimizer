@@ -11,6 +11,8 @@ from scipy.spatial import cKDTree
 from fuel.models import Station
 from fuel.services.normalization import EARTH_RADIUS_MILES
 
+MAX_SEGMENT_GAP_MILES = 0.25
+
 
 @dataclass(frozen=True)
 class StationIndex:
@@ -137,6 +139,42 @@ def invalidate_station_cache() -> None:
         _STATION_CACHE = None
 
 
+def _segment_haversine_miles(points: np.ndarray) -> np.ndarray:
+    """Compute vectorized haversine distances between consecutive (lat, lng) route points."""
+    if len(points) < 2:
+        return np.empty(0, dtype=np.float64)
+    lat1 = np.radians(points[:-1, 0])
+    lng1 = np.radians(points[:-1, 1])
+    lat2 = np.radians(points[1:, 0])
+    lng2 = np.radians(points[1:, 1])
+    d_lat = lat2 - lat1
+    d_lng = lng2 - lng1
+    a = np.sin(d_lat / 2.0) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin(d_lng / 2.0) ** 2
+    return 2.0 * EARTH_RADIUS_MILES * np.arctan2(np.sqrt(a), np.sqrt(np.maximum(0.0, 1.0 - a)))
+
+
+def densify_route_points(
+    points: np.ndarray,
+    max_gap_miles: float = MAX_SEGMENT_GAP_MILES,
+) -> np.ndarray:
+    """Vectorized linear interpolation so no consecutive point gap exceeds max_gap_miles."""
+    if len(points) < 2:
+        return points
+
+    seg_miles = _segment_haversine_miles(points)
+    counts = np.maximum(1, np.ceil(seg_miles / max_gap_miles).astype(np.int64))
+    if np.all(counts == 1):
+        return points
+
+    total_sub = int(counts.sum())
+    seg_idx = np.repeat(np.arange(len(seg_miles)), counts)
+    starts = np.cumsum(counts) - counts
+    offsets = np.arange(total_sub, dtype=np.float64) - np.repeat(starts, counts)
+    t = (offsets / np.repeat(counts, counts))[:, None]
+    interp = points[seg_idx] + t * (points[seg_idx + 1] - points[seg_idx])
+    return np.vstack((interp, points[-1:]))
+
+
 def cumulative_route_miles(points: np.ndarray, total_distance_miles: float) -> np.ndarray:
     """Compute vectorized haversine cumulative distances, scaled to provider distance_miles."""
     n = len(points)
@@ -145,14 +183,7 @@ def cumulative_route_miles(points: np.ndarray, total_distance_miles: float) -> n
     if n == 1:
         return np.array([0.0], dtype=np.float64)
 
-    lat1 = np.radians(points[:-1, 0])
-    lng1 = np.radians(points[:-1, 1])
-    lat2 = np.radians(points[1:, 0])
-    lng2 = np.radians(points[1:, 1])
-    d_lat = lat2 - lat1
-    d_lng = lng2 - lng1
-    a = np.sin(d_lat / 2.0) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin(d_lng / 2.0) ** 2
-    seg_miles = 2.0 * EARTH_RADIUS_MILES * np.arctan2(np.sqrt(a), np.sqrt(np.maximum(0.0, 1.0 - a)))
+    seg_miles = _segment_haversine_miles(points)
     cum = np.concatenate(([0.0], np.cumsum(seg_miles)))
     if cum[-1] > 0.0 and total_distance_miles > 0.0:
         cum *= total_distance_miles / cum[-1]
@@ -174,12 +205,13 @@ def find_corridor_stations(
     if len(index.ids) == 0:
         return []
 
+    densified_points = densify_route_points(route_points, max_gap_miles=MAX_SEGMENT_GAP_MILES)
     base_corridor = (
         float(settings.CORRIDOR_MILES) if corridor_miles is None else float(corridor_miles)
     )
     max_radius = max(base_corridor, float(index.uncertainties.max()))
 
-    route_ecef = latlng_to_ecef_miles(route_points)
+    route_ecef = latlng_to_ecef_miles(densified_points)
     tree = cKDTree(route_ecef)
     chord_dists, nearest_idx = tree.query(
         index.ecef,
@@ -206,7 +238,7 @@ def find_corridor_stations(
     accepted_offsets = arc_offsets[accepted_mask]
     accepted_route_idx = nearest_idx[accepted_station_idx]
 
-    cum_miles = cumulative_route_miles(route_points, total_distance_miles)
+    cum_miles = cumulative_route_miles(densified_points, total_distance_miles)
     station_miles = cum_miles[accepted_route_idx]
 
     results = [
