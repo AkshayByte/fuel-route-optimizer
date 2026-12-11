@@ -1,0 +1,18 @@
+# Python / virtualenv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Environment & local DB
+.env
+db.sqlite3
+db.sqlite3-journal
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+Thumbs.db
