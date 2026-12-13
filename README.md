@@ -153,7 +153,7 @@ curl -s -X POST http://127.0.0.1:8000/api/route/ \
   }
 }
 ```
-*(Per-stop `cost` is computed from exact `Decimal` gallons before rounding to the cent; `gallons_purchased` is rounded to 3 decimal places for display only, so `round(gallons_purchased * price_per_gallon, 2)` can differ by `$0.01` on individual stops while `totals.total_fuel_cost` equals the exact sum of the per-stop `cost` strings.)*
+*(Note: `cost` is computed from unrounded gallons, while `gallons_purchased` is displayed to 3 decimals, so `gallons_purchased * price_per_gallon` can differ from `cost` by `$0.01` on some stops (e.g., stops `1` and `6` in this sample). `totals.total_fuel_cost` always equals the sum of the stop `cost` values.)*
 
 ### `GET /api/route/map/<cache_key>/`
 Returns a self-contained Leaflet + OpenStreetMap HTML page displaying the route polyline, start/finish markers, numbered fuel stops with popups (name, address, price, gallons, cost, precision), and summary totals. Returns `404` JSON if unknown or expired.
@@ -174,6 +174,8 @@ All errors return `{"error": {"code": "...", "message": "...", "details"?: {...}
 | `500` | `internal_error` | Unhandled server error (logged with `request_id`, no traceback exposed) |
 | `502` | `routing_provider_error` | Upstream HTTP error/auth/rate-limit failure (including unset/invalid `ORS_API_KEY`) |
 | `504` | `routing_timeout` | Upstream provider exceeded `ROUTING_TIMEOUT_SECONDS` (default `30s`) |
+
+**Troubleshooting:** A `502 routing_provider_error` with message `"Upstream routing provider failed."` usually means `ORS_API_KEY` is missing or invalid in `.env`; check the server log for the exact reason.
 
 ---
 
@@ -233,7 +235,7 @@ Verified against an independent exhaustive dynamic program over `(station_idx, i
 - **How 1 external call is achieved:** `"City, ST"` and `"City, Statename"` inputs resolve offline against `Place` and `CountySubdivision`; `"lat,lng"` inputs parse locally. Only **1** `POST /openrouteservice/v2/directions/driving-car` call is made per cache miss. `RouteCache` (24h TTL, keyed by SHA-256 of rounded coords + `initial_fuel_miles` + algorithm version) serves repeat `"City, ST"` / `"lat,lng"` requests with **`0`** external calls. *(Note: free-form addresses that fall back to Pelias still make 1 external geocode call on route cache hits.)*
 - **Measured corridor speed:** Vectorized 3D-ECEF spherical `cKDTree` (`scipy`) + `0.25`-mi linear densification handles `20,000` route points x `6,000` stations in **`25.09–27.16 ms`** (`5` runs).
 - **Measured live latency (`scripts/smoke_live.py`, 1 run = 3 cold routes + 1 cached repeat):**
-  - **Cold upstream provider latency (`provider_ms`, 3 cold runs):** **`1,327.60–2,273.14 ms`** (`1.33–2.27 s` min/max). Note: `ROUTING_TIMEOUT_SECONDS` defaults to `30s`, and the client retries once on `5xx` or connection errors (never on timeouts or `4xx`).
+  - **Cold upstream provider latency (`provider_ms`, 3 cold runs):** Cold latency is dominated by the routing provider and varies widely between runs and days (this smoke run: **`1.33–2.27 s`** / `1,327.60–2,273.14 ms`; slower runs were seen during development), and requests exceeding `ROUTING_TIMEOUT_SECONDS` (`30 s`) return `504 routing_timeout` (the client retries once on `5xx` or connection errors, never on timeouts or `4xx`).
   - **Server compute time (`compute_ms`, excluding ORS):** The first request after startup loads all `6,071` stations from SQLite into memory and is slower (**`112.75 ms`**); subsequent cold requests are tens of ms (**`27.52–46.25 ms`**).
   - **Cached repeat (`elapsed_ms`):** **`7.53 ms`**, `0` external calls (`0.00 ms` provider).
 
