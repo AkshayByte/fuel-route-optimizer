@@ -188,6 +188,7 @@ def test_post_route_dallas_to_seattle_and_cached_repeat() -> None:
     map_resp = client.get(body1["map_url"])
     assert map_resp.status_code == 200
     assert "text/html" in map_resp["Content-Type"]
+    assert map_resp["Referrer-Policy"] == "strict-origin-when-cross-origin"
     html = map_resp.content.decode("utf-8")
     assert "ROUTE_GEOJSON" in html
     assert '"LineString"' in html
