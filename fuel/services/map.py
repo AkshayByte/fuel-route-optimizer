@@ -223,7 +223,7 @@ def render_route_map_html(payload: dict[str, Any]) -> str:
       escapeHtml(ROUTE_SUMMARY.fuel_stops_count) + "</div>";
 
     const map = L.map("map");
-    L.tileLayer("https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png", {{
+    L.tileLayer("https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png", {{
       maxZoom: 18,
       attribution: "&copy; OpenStreetMap contributors"
     }}).addTo(map);
